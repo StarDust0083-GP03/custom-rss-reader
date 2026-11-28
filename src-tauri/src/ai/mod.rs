@@ -115,7 +115,7 @@ pub const LEGACY_TRANSLATION_PROVENANCE: &str = "legacy";
 
 /// Bumped whenever the translation prompts change. Cached translations
 /// record it so a prompt change does not silently reuse old text.
-pub const TRANSLATION_PROMPT_VERSION: i64 = 1;
+pub const TRANSLATION_PROMPT_VERSION: i64 = 2;
 
 /// Max retry attempts for LLM calls.
 pub const MAX_RETRIES: usize = 2;

@@ -237,53 +237,71 @@ const MAX_LLM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// How many times a block may be halved before truncation is reported.
 const MAX_SPLIT_DEPTH: usize = 2;
 
-/// Shortest block worth splitting; below this the pieces lose too much context.
+/// Shortest single paragraph worth splitting mid-sentence.
 const MIN_SPLITTABLE_CHARS: usize = 600;
 
-/// Validate every pair, not just the presence of two class-name strings.
-/// HTML repair must not turn an unclosed answer into an apparently valid
-/// document: the repaired tree can absorb later pairs into the wrong cell.
-fn validate_bilingual_block(raw: &str) -> Result<()> {
-    use scraper::{ElementRef, Html, Selector};
+/// Assemble the original and the HTML locally; the provider returns only text.
+fn render_translation(block: &str, answer: &str) -> Result<String> {
+    use std::fmt::Write;
 
-    let invalid = |reason: &str| AppError::OperationFailed(format!(
-        "LLM returned text that is not a bilingual pair: {reason}"
-    ));
-    let html = Html::parse_fragment(raw);
-    if !html.errors.is_empty() {
-        return Err(invalid("malformed or unclosed HTML"));
+    let invalid = |reason: &str| {
+        AppError::OperationFailed(format!("Invalid translation response: {reason}"))
+    };
+    let answer = answer.trim();
+    let answer = answer
+        .strip_prefix("```json\n")
+        .or_else(|| answer.strip_prefix("```\n"))
+        .and_then(|body| body.strip_suffix("```"))
+        .unwrap_or(answer);
+    let translations: Vec<(usize, String)> =
+        serde_json::from_str(answer).map_err(|_| invalid("expected a JSON array of ID/text pairs"))?;
+    let originals = source_paragraphs(block);
+    if translations.len() != originals.len() {
+        return Err(invalid("missing or extra paragraphs"));
     }
-    let original_selector = Selector::parse("div.paragraph-original").unwrap();
-    let translated_selector = Selector::parse("div.paragraph-translated").unwrap();
-    let image_selector = Selector::parse("img").unwrap();
-    let originals: Vec<_> = html.select(&original_selector).collect();
-    let translations: Vec<_> = html.select(&translated_selector).collect();
-    if originals.is_empty() || originals.len() != translations.len() {
-        return Err(invalid("each original must have one translated side"));
-    }
-    for (original, translated) in originals.iter().zip(&translations) {
-        // Bare pairs are supported by the renderer, but each translated side
-        // must still be the next element sibling of its own original.
-        let next = original.next_siblings().find_map(ElementRef::wrap);
-        if next.map(|el| el.id()) != Some(translated.id()) {
-            return Err(invalid("original and translation are not adjacent siblings"));
+
+    let mut out = String::new();
+    for (index, (original, (id, translated))) in originals.iter().zip(translations).enumerate() {
+        if id != index + 1 {
+            return Err(invalid("paragraph IDs must be consecutive and in source order"));
         }
-        if translated.text().all(|text| {
-            text.trim().is_empty()
-                || (text.contains("![") && is_empty_image_label(strip_markdown_images(text).trim()))
-        }) {
-            // An image-only paragraph has no prose to translate, but a blank
-            // translation for mixed image-and-text content is still data loss.
-            let original_text = original.text().collect::<String>();
-            let prose = strip_markdown_images(&original_text);
-            let has_image =
-                original.select(&image_selector).next().is_some() || prose != original_text;
-            if !has_image || !is_empty_image_label(prose.trim()) {
-                return Err(invalid("empty translated side"));
+        let translated = strip_markdown_images(&translated);
+        let translated = if is_image_only(original) {
+            String::new()
+        } else {
+            if is_empty_image_label(translated.trim()) || is_image_only(&translated) {
+                return Err(invalid("empty translation for a text paragraph"));
             }
-        }
+            // The reader re-renders bare text as Markdown; an HTML paragraph
+            // keeps these escaped code symbols literal through that pass.
+            format!("<p>{}</p>", escape_translation_text(translated.trim()))
+        };
+        writeln!(
+            out,
+            r#"<div class="translation-paragraph"><div class="paragraph-original">{}</div><div class="paragraph-translated">{translated}</div></div>"#,
+            escape_translation_text(original),
+        )
+        .unwrap();
     }
-    Ok(())
+    Ok(out)
+}
+
+fn escape_translation_text(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn is_image_only(source: &str) -> bool {
+    let prose = strip_markdown_images(source);
+    if prose != source && is_empty_image_label(prose.trim()) {
+        return true;
+    }
+    if !prose.contains('<') {
+        return false;
+    }
+    let html = scraper::Html::parse_fragment(&prose);
+    let img = scraper::Selector::parse("img").unwrap();
+    html.select(&img).next().is_some()
+        && is_empty_image_label(html.root_element().text().collect::<String>().trim())
 }
 
 /// The visible text of a linked image may be just the link's empty label
@@ -339,146 +357,26 @@ pub(crate) fn strip_markdown_images(s: &str) -> String {
     out
 }
 
-/// Marker prefix handed to the model, e.g. `###P3###`.
-///
-/// Batching several paragraphs into one request is what keeps the call count
-/// low, but it also lets the model collapse the whole block into one pair.
-/// Numbering the paragraphs gives the model a stable anchor to repeat and
-/// gives us something exact to verify.
-const PARAGRAPH_MARKER_PREFIX: &str = "###P";
-const PARAGRAPH_MARKER_SUFFIX: &str = "###";
-
-/// Prefix each paragraph of a block with its marker line.
-fn mark_paragraphs(block: &str) -> String {
-    let mut out = String::with_capacity(block.len() + 32);
-    let mut index = 0usize;
-    let mut current = String::new();
-
-    let flush = |out: &mut String, index: &mut usize, current: &mut String| {
-        if current.trim().is_empty() {
-            current.clear();
-            return;
-        }
-        *index += 1;
-        out.push_str(&format!("{PARAGRAPH_MARKER_PREFIX}{index}{PARAGRAPH_MARKER_SUFFIX}\n"));
-        out.push_str(current);
-        current.clear();
-    };
-
+/// Blank lines separate paragraphs in both the prompt and the result.
+fn source_paragraphs(block: &str) -> Vec<&str> {
+    let mut paragraphs = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
     for line in block.split_inclusive('\n') {
         if line.trim().is_empty() {
-            flush(&mut out, &mut index, &mut current);
-            out.push_str(line);
-        } else {
-            current.push_str(line);
-        }
-    }
-    flush(&mut out, &mut index, &mut current);
-
-    if index == 0 {
-        // Nothing paragraph-shaped to mark; send the block untouched.
-        return block.to_string();
-    }
-    out
-}
-
-/// Byte index just past a marker starting at `start`, if one starts there.
-fn marker_end_at(text: &str, start: usize) -> Option<usize> {
-    if !text[start..].starts_with(PARAGRAPH_MARKER_PREFIX) {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    let mut end = start + PARAGRAPH_MARKER_PREFIX.len();
-    let digits_start = end;
-    while end < bytes.len() && bytes[end].is_ascii_digit() {
-        end += 1;
-    }
-    if end == digits_start || !text[end..].starts_with(PARAGRAPH_MARKER_SUFFIX) {
-        return None;
-    }
-    Some(end + PARAGRAPH_MARKER_SUFFIX.len())
-}
-
-/// Remove marker tokens from a model answer.
-///
-/// The markers must never reach the reader. A marker that occupied its own
-/// line takes the line's newline with it, so no stray blank line is left
-/// behind (and blank lines inside the preserved markdown are not touched).
-fn strip_paragraph_markers(answer: &str) -> String {
-    let mut out = String::with_capacity(answer.len());
-    let mut i = 0usize;
-    while i < answer.len() {
-        if let Some(after) = marker_end_at(answer, i) {
-            i = after;
-            if answer[i..].starts_with('\n') {
-                i += 1;
+            let paragraph = block[start..offset].trim();
+            if !paragraph.is_empty() {
+                paragraphs.push(paragraph);
             }
-            continue;
+            start = offset + line.len();
         }
-        let ch = answer[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
+        offset += line.len();
     }
-    out
-}
-
-/// Marker numbers present in a model answer, in order.
-fn paragraph_markers_in(answer: &str) -> Vec<usize> {
-    let mut found = Vec::new();
-    let mut i = 0usize;
-    while i < answer.len() {
-        if let Some(after) = marker_end_at(answer, i) {
-            let digits =
-                &answer[i + PARAGRAPH_MARKER_PREFIX.len()..after - PARAGRAPH_MARKER_SUFFIX.len()];
-            if let Ok(number) = digits.parse::<usize>() {
-                found.push(number);
-            }
-            i = after;
-            continue;
-        }
-        let ch = answer[i..].chars().next().unwrap_or(' ');
-        i += ch.len_utf8();
+    let tail = block[start..].trim();
+    if !tail.is_empty() {
+        paragraphs.push(tail);
     }
-    found
-}
-
-/// Paragraphs in a source block: non-empty runs separated by a blank line.
-fn count_paragraphs(text: &str) -> usize {
-    let mut count = 0;
-    let mut in_paragraph = false;
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            in_paragraph = false;
-        } else if !in_paragraph {
-            in_paragraph = true;
-            count += 1;
-        }
-    }
-    count
-}
-
-/// Bilingual pairs in a model answer.
-fn count_translation_pairs(answer: &str) -> usize {
-    let html = scraper::Html::parse_fragment(answer);
-    let selector = scraper::Selector::parse("div.paragraph-original").unwrap();
-    html.select(&selector).count()
-}
-
-/// Did the model collapse a multi-paragraph block into a single pair?
-fn collapses_paragraphs(answer: &str, block: &str) -> bool {
-    let paragraphs = count_paragraphs(block);
-    let pairs = count_translation_pairs(answer);
-    let markers = paragraph_markers_in(answer);
-    // A model that ignores markers must still supply exactly one pair per
-    // paragraph. A ratio allowed e.g. 3 of 4 paragraphs to disappear silently.
-    if pairs != paragraphs {
-        return true;
-    }
-    // Some models repeat markers on both sides. Duplicates are harmless only
-    // when every expected paragraph ID is present and no extra IDs appear.
-    !markers.is_empty()
-        && ((1..=paragraphs).any(|n| !markers.contains(&n))
-            || markers.iter().any(|n| *n == 0 || *n > paragraphs))
+    paragraphs
 }
 
 fn is_truncation_error(error: &AppError) -> bool {
@@ -493,11 +391,6 @@ fn is_truncation_error(error: &AppError) -> bool {
 /// CJK text at the wrong place and could panic when the byte index landed
 /// inside a character.
 fn split_for_translation(block: &str) -> Option<(String, String)> {
-    let char_count = block.chars().count();
-    if char_count < MIN_SPLITTABLE_CHARS {
-        return None;
-    }
-
     let total_bytes = block.len();
     let mut boundaries: Vec<usize> = Vec::new();
     let mut offset = 0usize;
@@ -512,9 +405,14 @@ fn split_for_translation(block: &str) -> Option<(String, String)> {
     let split_at = boundaries
         .iter()
         .copied()
-        .filter(|position| *position > total_bytes / 5 && *position < total_bytes * 4 / 5)
+        .filter(|&position| {
+            !block[..position].trim().is_empty() && !block[position..].trim().is_empty()
+        })
         .min_by_key(|position| position.abs_diff(target))
         .or_else(|| {
+            if block.chars().count() < MIN_SPLITTABLE_CHARS {
+                return None;
+            }
             // No usable paragraph break: fall back to the last char boundary
             // before the middle, then to a word boundary there.
             let safe = block
@@ -752,53 +650,6 @@ impl LlmAiService {
         Ok(strip_think_tags(&choice.message.content))
     }
 
-    /// Build the (system, user) prompt pair for translating a single block.
-    fn build_translation_prompts(
-        &self,
-        block: &str,
-        source_lang: &str,
-        target_lang: &str,
-        is_html: bool,
-    ) -> (String, String) {
-        let system_prompt = if is_html {
-            format!(
-                "You are a professional translator. Translate the following HTML content from {} to {}.\n\
-                Return exactly one bilingual pair for each numbered paragraph. Repeat each ###P<n>### marker before its pair; never merge or omit paragraphs.\n\
-                CRITICAL RULES:\n\
-                1. ONLY translate the text provided below. Do NOT add, generate, or retrieve any content from your training data or external knowledge.\n\
-                2. Preserve ALL HTML tags from the original exactly as they are. Do not modify, remove, or add any HTML tags.\n\
-                3. Do NOT generate any HTML structure, CSS classes, or UI elements that were not in the original.\n\
-                4. If the content is just a short snippet or summary, translate ONLY that snippet — do not expand it into a full article.\n\
-                Output format:\n\
-                <div class=\"translation-paragraph\">\n\
-                <div class=\"paragraph-original\">[ORIGINAL]</div>\n\
-                <div class=\"paragraph-translated\">[TRANSLATED]</div>\n\
-                </div>\n\
-                Replace [ORIGINAL] with the original text and [TRANSLATED] with the translation.\
-                Keep all HTML tags from the original inside the paragraph-original div.\
-                The translated version should contain clean text (no HTML tags).",
-                source_lang, target_lang
-            )
-        } else {
-            format!(
-                "You are a professional translator. Translate the following text from {} to {}.\n\
-                The text may contain Markdown formatting (**bold**, [links](url), # headings, etc.).\n\
-                Return exactly one bilingual pair for each numbered paragraph. Repeat each ###P<n>### marker before its pair; never merge or omit paragraphs.\n\
-                CRITICAL RULES:\n\
-                1. In the paragraph-original div, PRESERVE all Markdown formatting syntax exactly as-is.\n\
-                2. In the paragraph-translated div, output only clean translated text — do NOT add HTML or Markdown formatting.\n\
-                3. Do NOT wrap the content in HTML tags like <p> or <span>.\n\
-                Output format:\n\
-                <div class=\"translation-paragraph\">\n\
-                <div class=\"paragraph-original\">[ORIGINAL]</div>\n\
-                <div class=\"paragraph-translated\">[TRANSLATED]</div>\n\
-                </div>",
-                source_lang, target_lang
-            )
-        };
-        (system_prompt, block.to_string())
-    }
-
     /// Classify a network/HTTP error as transient (retry) or permanent (give up).
     fn classify_error(err: &AppError) -> LlmErrorKind {
         match err {
@@ -844,64 +695,6 @@ impl LlmAiService {
         Err(last_err.unwrap_or_else(|| AppError::Internal("retry loop exited unexpectedly".into())))
     }
 
-    /// Translate a sized block, recovering from truncation or paragraph
-    /// collapse.
-    ///
-    /// Structural failures are retried in smaller pieces, recursively but
-    /// bounded. If recovery is exhausted, fail closed: a known incomplete
-    /// answer must never become the article's cached translation.
-    #[allow(clippy::too_many_arguments)]
-    async fn translate_block_sized(
-        &self,
-        block: &str,
-        system_prompt: String,
-        user_prompt: String,
-        model: String,
-        max_tokens: Option<u32>,
-        temperature: Option<f32>,
-        source_lang: &str,
-        target_lang: &str,
-        is_html: bool,
-        depth: usize,
-    ) -> Result<String> {
-        let source_lang = source_lang.to_string();
-        let target_lang = target_lang.to_string();
-        self.translate_with_recovery(block, depth, move |part: String| {
-            // Markers are added here, not upstream, so every entry point
-            // (streaming pipeline, whole-article translate, retries) sends the
-            // same contract.
-            let (system, user) = if part == block {
-                (system_prompt.clone(), user_prompt.clone())
-            } else {
-                // A re-prompt for a split half is built fresh, keeping the
-                // same language pair and content mode as the parent request.
-                self.build_translation_prompts(&part, &source_lang, &target_lang, is_html)
-            };
-            // Marked exactly once: the original user prompt is unmarked, and
-            // a re-prompt for a split half is marked fresh above.
-            let user = mark_paragraphs(&user);
-            let request = ChatRequest {
-                model: model.clone(),
-                messages: vec![
-                    ChatMessage {
-                        role: "system".into(),
-                        content: system,
-                    },
-                    ChatMessage {
-                        role: "user".into(),
-                        content: user,
-                    },
-                ],
-                max_tokens,
-                temperature,
-            };
-            // Transient provider errors (429, 5xx, timeouts) are retried here;
-            // the recovery loop only handles truncation and collapse.
-            async move { self.with_retry(|| self.send_request(&request)).await }
-        })
-        .await
-    }
-
     /// Ask for a block and recover from truncation or paragraph collapse.
     ///
     /// `call` is the request function, injected so the recovery behaviour can
@@ -917,13 +710,8 @@ impl LlmAiService {
         Fut: std::future::Future<Output = Result<String>>,
     {
         let error = match call(block.to_string()).await {
-            Ok(answer) => match validate_bilingual_block(&answer) {
-                Ok(()) if !collapses_paragraphs(&answer, block) => {
-                    return Ok(strip_paragraph_markers(&answer));
-                }
-                Ok(()) => AppError::OperationFailed(
-                    "LLM returned an incomplete or misnumbered translation".into(),
-                ),
+            Ok(answer) => match render_translation(block, &answer) {
+                Ok(html) => return Ok(html),
                 Err(error) => error,
             },
             Err(error) if is_truncation_error(&error) => error,
@@ -980,27 +768,40 @@ impl AiService for LlmAiService {
         block: &str,
         source_lang: &str,
         target_lang: &str,
-        is_html: bool,
+        _is_html: bool,
     ) -> Result<String> {
-        let (system_prompt, user_prompt) =
-            self.build_translation_prompts(block, source_lang, target_lang, is_html);
-
-        let model = self.config.model.clone();
-        let max_tokens = self.config.max_tokens;
-        let temperature = self.config.temperature;
-
-        self.translate_block_sized(
-            block,
-            system_prompt,
-            user_prompt,
-            model,
-            max_tokens,
-            temperature,
-            source_lang,
-            target_lang,
-            is_html,
-            0,
-        )
+        let system = format!(
+            "Translate only the supplied text from {source_lang} to {target_lang}. \
+             The input is a JSON array of [paragraph ID, source text] pairs. \
+             Return only a JSON array of [paragraph ID, translated text] pairs, in the same order \
+             and with exactly the same IDs, for example [[1,\"译文\"],[2,\"\"]]. \
+             Translate the prose; preserve literal code and symbols as text. \
+             Do not copy the source, emit HTML or Markdown, or merge or omit paragraphs. \
+             Return an empty string only for a paragraph consisting solely of images."
+        );
+        self.translate_with_recovery(block, 0, move |part| {
+            let numbered: Vec<_> = source_paragraphs(&part)
+                .into_iter()
+                .enumerate()
+                .map(|(index, source)| (index + 1, source))
+                .collect();
+            let request = ChatRequest {
+                model: self.config.model.clone(),
+                messages: vec![
+                    ChatMessage {
+                        role: "system".into(),
+                        content: system.clone(),
+                    },
+                    ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::to_string(&numbered).expect("IDs and strings serialize"),
+                    },
+                ],
+                max_tokens: self.config.max_tokens,
+                temperature: self.config.temperature,
+            };
+            async move { self.with_retry(|| self.send_request(&request)).await }
+        })
         .await
     }
 
@@ -2371,336 +2172,97 @@ mod tests {
         .expect("service")
     }
 
-    fn pair(original: &str) -> String {
-        format!(
-            "<div class=\"translation-paragraph\">\n\
-             <div class=\"paragraph-original\">{original}</div>\n\
-             <div class=\"paragraph-translated\">译文</div>\n</div>"
+    fn pair_count(html: &str) -> usize {
+        let doc = scraper::Html::parse_fragment(html);
+        assert!(doc.errors.is_empty(), "{:?}", doc.errors);
+        doc.select(&scraper::Selector::parse("div.paragraph-original").unwrap())
+            .count()
+    }
+
+    #[test]
+    fn rendering_preserves_code_angles_and_images_without_html_repair() {
+        let source = "Before the image.\n\n[![chart](chart.png)](full.png)\n\n<img src=\"photo.png\">\n\nThe result is `Option<Vec<String>>` if x < y.";
+        let html = render_translation(
+            source,
+            r#"[[1,"图像前。"],[2,""],[3,""],[4,"当 x < y 时返回 Option<Vec<String>>。"]]"#,
         )
-    }
-
-    fn paragraph(text: &str) -> String {
-        format!("{text} {}\n\n", "内容".repeat(200))
-    }
-
-    /// CJK text is three bytes per character, so a byte index computed from a
-    /// character count lands inside a character: the split drifted to roughly a
-    /// third of the way in (and `split_at` would panic on an unlucky boundary).
-    #[test]
-    fn splitting_is_byte_safe_and_balanced() {
-        let block = format!("{}{}", paragraph("第一段"), paragraph("第二段"));
-        let (first, second) = split_for_translation(&block).expect("splittable");
-
-        let total = block.chars().count();
-        let a = first.chars().count();
-        let b = second.chars().count();
-        assert!(a + b == total, "nothing lost: {a} + {b} != {total}");
-        assert!(
-            a > total / 3 && b > total / 3,
-            "split must be balanced, got {a} + {b} of {total}"
-        );
-        assert_eq!(count_paragraphs(&first), 1, "split on the paragraph boundary");
-        assert_eq!(count_paragraphs(&second), 1);
-    }
-
-    #[test]
-    fn marking_and_stripping_round_trip() {
-        let block = "第一段。\n\n第二段。\n\n第三段。";
-        let marked = mark_paragraphs(block);
-        assert_eq!(paragraph_markers_in(&marked), vec![1, 2, 3]);
-        assert!(marked.contains("###P1###\n第一段。"), "{marked}");
-        assert_eq!(strip_paragraph_markers(&marked), block, "round-trip is lossless");
-
-        // A single paragraph still gets a marker.
-        assert_eq!(paragraph_markers_in(&mark_paragraphs("只有一段")), vec![1]);
-        // Nothing paragraph-shaped: leave the block alone.
-        assert_eq!(mark_paragraphs("   \n\n  "), "   \n\n  ");
-    }
-
-    #[test]
-    fn stripping_removes_markers_without_touching_content() {
-        // Marker on its own line: the line disappears entirely.
+        .unwrap();
+        assert_eq!(pair_count(&html), 4);
+        let doc = scraper::Html::parse_fragment(&html);
+        let originals = scraper::Selector::parse(".paragraph-original").unwrap();
         assert_eq!(
-            strip_paragraph_markers("###P1###\n正文一\n###P2###\n正文二"),
-            "正文一\n正文二"
+            doc.select(&originals)
+                .map(|el| el.text().collect::<String>())
+                .collect::<Vec<_>>(),
+            source_paragraphs(source),
         );
-        // Marker inline (some models put it inside the div): only the token goes.
-        assert_eq!(
-            strip_paragraph_markers("<div>###P7###正文</div>"),
-            "<div>正文</div>"
-        );
-        // Blank lines inside preserved markdown survive.
-        let answer = "###P1###\n<pre>a\n\nb</pre>";
-        assert_eq!(strip_paragraph_markers(answer), "<pre>a\n\nb</pre>");
-        // Something that only looks like a marker is left alone.
-        assert_eq!(strip_paragraph_markers("###Px###"), "###Px###");
-        assert_eq!(strip_paragraph_markers("###P12##"), "###P12##");
-    }
-
-    /// The contract the prompt asks for: markers repeated, one pair each.
-    #[tokio::test]
-    async fn marked_answers_keep_one_pair_per_paragraph() {
-        let svc = service();
-        let block = format!("{}{}{}", paragraph("第一段"), paragraph("第二段"), paragraph("第三段"));
-
-        let answer = svc
-            .translate_with_recovery(&block, 0, move |marked: String| async move {
-                // A well-behaved model: repeat each marker, one pair per block.
-                let mut out = String::new();
-                for chunk in marked.split("\n\n") {
-                    let chunk = chunk.trim();
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    let (marker, text) = match chunk.split_once('\n') {
-                        Some((head, rest)) if head.starts_with("###P") => (head, rest),
-                        _ => ("", chunk),
-                    };
-                    if !marker.is_empty() {
-                        out.push_str(marker);
-                        out.push('\n');
-                    }
-                    out.push_str(&pair(text.trim()));
-                    out.push('\n');
-                }
-                Ok(out)
-            })
-            .await
-            .expect("well-formed answer");
-
-        assert_eq!(count_translation_pairs(&answer), 3);
-        assert!(
-            !answer.contains("###P"),
-            "markers must never reach the reader: {answer}"
-        );
-    }
-
-    /// A model that answers only part of the block must not be accepted just
-    /// because the pairs it did return look proportionate.
-    #[test]
-    fn missing_paragraphs_are_detected_from_the_markers() {
-        let block = (1..=14)
-            .map(|n| format!("段落{n} {}\n\n", "内容".repeat(40)))
-            .collect::<String>();
-        assert_eq!(count_paragraphs(&block), 14);
-
-        // 8 of 14 answered: `8 * 2 >= 14` would pass the ratio check.
-        let partial: String = (1..=8)
-            .map(|n| format!("###P{n}###\n{}", pair(&format!("第{n}段"))))
-            .collect::<String>();
-        assert!(
-            collapses_paragraphs(&partial, &block),
-            "a partial answer must be treated as a structural failure"
-        );
-
-        // All 14 answered in 14 pairs: accepted.
-        let complete: String = (1..=14)
-            .map(|n| format!("###P{n}###\n{}", pair(&format!("第{n}段"))))
-            .collect::<String>();
-        assert!(!collapses_paragraphs(&complete, &block));
-
-        // Markers ignored but the pairs are all there: accepted on the ratio.
-        let unmarked: String = (1..=14).map(|n| pair(&format!("第{n}段"))).collect();
-        assert!(!collapses_paragraphs(&unmarked, &block));
+        assert!(html.contains("当 x &lt; y 时返回 Option&lt;Vec&lt;String&gt;&gt;。"));
     }
 
     #[test]
-    fn paragraph_and_pair_counting() {
-        let block = "one
-
-still one
-
-
- two
-
-three";
-        assert_eq!(
-            count_paragraphs(block),
-            4,
-            "blank-line-separated runs are paragraphs; consecutive blanks collapse"
-        );
-        assert_eq!(count_paragraphs("   \n\n  "), 0, "whitespace is not a paragraph");
-        assert_eq!(count_translation_pairs(&pair("x")), 1);
-        assert_eq!(count_translation_pairs(&format!("{}{}", pair("x"), pair("y"))), 2);
-    }
-
-    /// The model returned the whole block as one pair: the reader would see all
-    /// the original text followed by all the translation instead of paragraph
-    /// pairs. Recovery splits the block so each paragraph gets its own pair.
-    #[tokio::test]
-    async fn collapsed_answer_is_recovered_by_splitting_at_paragraph_boundaries() {
-        let svc = service();
-        let block = format!("{}{}", paragraph("第一段"), paragraph("第二段"));
-        assert_eq!(count_paragraphs(&block), 2);
-        assert!(block.chars().count() > MIN_SPLITTABLE_CHARS);
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        let answer = svc
-            .translate_with_recovery(&block, 0, move |part: String| {
-                counter.fetch_add(1, Ordering::SeqCst);
-                // Always one pair, whatever the input — the collapse case.
-                async move { Ok(pair(&part)) }
-            })
-            .await
-            .expect("recovery should succeed");
-
-        assert!(
-            count_translation_pairs(&answer) >= 2,
-            "the collapsed answer must be split into per-paragraph pairs: {answer}"
-        );
-        assert!(calls.load(Ordering::SeqCst) >= 2, "the block was re-asked in parts");
-    }
-
-    /// A model that answers correctly is not split (no wasted calls).
-    #[tokio::test]
-    async fn a_correct_multi_pair_answer_is_used_as_is() {
-        let svc = service();
-        let block = format!("{}{}", paragraph("第一段"), paragraph("第二段"));
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        let answer = svc
-            .translate_with_recovery(&block, 0, move |part: String| {
-                counter.fetch_add(1, Ordering::SeqCst);
-                let per_paragraph: String = part
-                    .split("\n\n")
-                    .filter(|p| !p.trim().is_empty())
-                    .map(pair)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                async move { Ok(per_paragraph) }
-            })
-            .await
-            .expect("passthrough");
-
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "one call, no splitting");
-        assert_eq!(count_translation_pairs(&answer), 2);
-    }
-
-    /// Truncation (reasoning models run out of budget) is recovered the same
-    /// way, and the two halves are concatenated in order.
-    #[tokio::test]
-    async fn truncation_is_recovered_by_splitting() {
-        let svc = service();
-        let block = format!("{}{}", paragraph("第一段"), paragraph("第二段"));
-
-        let answer = svc
-            .translate_with_recovery(&block, 0, move |part: String| {
-                let length = part.chars().count();
-                async move {
-                    if length > MIN_SPLITTABLE_CHARS {
-                        Err(AppError::OperationFailed(
-                            "LLM response was truncated (finish_reason=length) for a block with max_tokens=10"
-                                .into(),
-                        ))
-                    } else {
-                        Ok(pair(&part))
-                    }
-                }
-            })
-            .await
-            .expect("recovery should succeed");
-
-        assert_eq!(count_translation_pairs(&answer), 2);
-        let first = answer.find("第一段").unwrap_or(usize::MAX);
-        let second = answer.find("第二段").unwrap_or(usize::MAX);
-        assert!(first < second, "halves are concatenated in source order");
-    }
-
-    #[tokio::test]
-    async fn exhausted_depth_rejects_an_incomplete_answer() {
-        let block = format!("{}{}", paragraph("第一段"), paragraph("第二段"));
-        let result = service()
-            .translate_with_recovery(&block, MAX_SPLIT_DEPTH, |_| async {
-                Ok(pair("only the first paragraph survived"))
-            })
-            .await;
-        assert!(result.is_err(), "must not cache a known incomplete answer");
-    }
-
-    #[tokio::test]
-    async fn short_unsplittable_blocks_do_not_bypass_validation() {
-        let result = service()
-            .translate_with_recovery("First paragraph.\n\nSecond paragraph.", 0, |_| async {
-                Ok(format!("###P1###\n{}", pair("First paragraph.")))
-            })
-            .await;
-        assert!(result.is_err(), "short blocks must fail closed instead of leaking markers and partial text");
-    }
-
-    #[test]
-    fn validates_every_bilingual_side_and_rejects_repaired_html() {
-        assert!(validate_bilingual_block(&pair("complete")).is_ok());
-        let original = r#"<div class="paragraph-original">source</div>"#;
-        let translated = r#"<div class="paragraph-translated">translation</div>"#;
-        let invalid = [
-            format!("{original}{translated}{original}"),
-            format!("{}{original}<div class=\"paragraph-translated\"></div>", pair("first")),
-            format!("{original}<div class=\"paragraph-translated\">"),
-            "paragraph-original paragraph-translated".to_string(),
-        ];
-        for answer in invalid {
-            assert!(validate_bilingual_block(&answer).is_err(), "accepted invalid HTML: {answer}");
-        }
-    }
-
-    #[test]
-    fn unmarked_partial_answers_and_missing_markers_are_rejected() {
-        let source = (1..=4).map(|n| format!("paragraph {n}")).collect::<Vec<_>>().join("\n\n");
-        let partial = format!("{}{}{}", pair("1"), pair("2"), pair("3"));
-        assert!(collapses_paragraphs(&partial, &source));
-        let duplicate = (1..=4).map(|_| format!("###P1###\n{}", pair("1"))).collect::<String>();
-        assert!(collapses_paragraphs(&duplicate, &source));
-    }
-
-    #[tokio::test]
-    async fn image_only_paragraphs_do_not_abort_translation() {
-        let block = "Before the figure.\n\n![chart](https://example.com/chart.png)\n\n[![linked](https://example.com/linked.png)](https://example.com/full.png)\n\n<img src=\"https://example.com/photo.jpg\" alt=\"Photo\">\n\nAfter the figures.";
-        let answer = service()
-            .translate_with_recovery(block, 0, |_| async {
-                Ok(format!(
-                    "{}{}{}{}{}",
-                    pair("Before the figure."),
-                    "<div class=\"translation-paragraph\"><div class=\"paragraph-original\">![chart](https://example.com/chart.png)</div><div class=\"paragraph-translated\"></div></div>",
-                    "<div class=\"translation-paragraph\"><div class=\"paragraph-original\">[![linked](https://example.com/linked.png)](https://example.com/full.png)</div><div class=\"paragraph-translated\"></div></div>",
-                    "<div class=\"translation-paragraph\"><div class=\"paragraph-original\"><img src=\"https://example.com/photo.jpg\" alt=\"Photo\"></div><div class=\"paragraph-translated\"></div></div>",
-                    pair("After the figures.")
-                ))
-            })
-            .await
-            .expect("image-only paragraphs have nothing to translate");
-        assert_eq!(count_translation_pairs(&answer), 5);
-    }
-
-    #[test]
-    fn images_do_not_excuse_an_empty_translation_for_prose() {
-        for (original, translated) in [
-            (r#"Read this <img src="chart.png">"#, ""),
-            ("Read this ![chart](chart.png)", "![chart](chart.png)"),
-            ("Read this ![chart](chart.png)", "[![chart](chart.png)](full.png)"),
-            ("![chart](chart.png) [unfinished](", ""),
+    fn invalid_answers_do_not_turn_into_finished_translations() {
+        let source = "Before the image.\n\nRead this ![chart](chart.png)";
+        for answer in [
+            r#"[[1,"第一段"]]"#,
+            r#"[[1,"第一段"],[1,"重复"]]"#,
+            r#"[[2,"第二段"],[1,"第一段"]]"#,
+            r#"[[1,"第一段"],[2,""]]"#,
+            r#"[[1,"第一段"],[2,"![chart](chart.png)"]]"#,
+            r#"[[1,"第一段"],[2,"<img src='chart.png'>"]]"#,
+            "Not JSON",
         ] {
-            let answer = format!(
-                "<div class=\"paragraph-original\">{original}</div><div class=\"paragraph-translated\">{translated}</div>"
-            );
-            assert!(
-                validate_bilingual_block(&answer).is_err(),
-                "prose was left untranslated: {answer}"
-            );
+            assert!(render_translation(source, answer).is_err(), "{answer}");
         }
+        assert!(render_translation(source, r#"[[1,"第一段"],[2,"第二段"]]"#).is_ok());
     }
 
-    /// Nothing usable in the answer: fail loudly rather than cache junk.
     #[tokio::test]
-    async fn a_non_bilingual_answer_is_rejected() {
-        let svc = service();
-        let error = svc
-            .translate_with_recovery("short paragraph", 0, move |_: String| async move {
-                Ok("I cannot help with that.".to_string())
+    async fn short_blocks_recover_from_missing_paragraphs() {
+        let source = "First paragraph.\n\nSecond paragraph.";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let result = service()
+            .translate_with_recovery(source, 0, move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Ok(r#"[[1,"译文"]]"#.to_string()) }
             })
             .await
-            .expect_err("must not be accepted");
-        assert!(error.to_string().contains("not a bilingual pair"), "{error}");
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(pair_count(&result), 2);
+        assert!(result.find("First paragraph.").unwrap() < result.find("Second paragraph.").unwrap());
     }
+
+    #[tokio::test]
+    async fn truncation_recovers_without_saving_a_partial_answer() {
+        let source = format!("第一段 {}\n\n第二段 {}", "内容".repeat(200), "内容".repeat(200));
+        let (a, b) = split_for_translation(&source).unwrap();
+        assert_eq!(format!("{a}{b}"), source);
+        assert_eq!(source_paragraphs(&a).len(), 1);
+        assert_eq!(source_paragraphs(&b).len(), 1);
+        let result = service()
+            .translate_with_recovery(&source, 0, |part| async move {
+                if source_paragraphs(&part).len() > 1 {
+                    Err(AppError::OperationFailed(
+                        "LLM response was truncated (finish_reason=length)".into(),
+                    ))
+                } else {
+                    Ok(r#"[[1,"译文"]]"#.to_string())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(pair_count(&result), 2);
+    }
+
+    #[tokio::test]
+    async fn exhausted_recovery_rejects_an_incomplete_answer() {
+        let result = service()
+            .translate_with_recovery("First paragraph.\n\nSecond paragraph.", MAX_SPLIT_DEPTH, |_| async {
+                Ok(r#"[[1,"只有第一段"]]"#.to_string())
+            })
+            .await;
+        assert!(result.is_err());
+    }
+
 }

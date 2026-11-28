@@ -62,6 +62,19 @@ describe("parallel layout with formatted originals", () => {
     expect(rows[4].querySelector(".paragraph-translated")?.textContent).toBe("");
   });
 
+  it("renders escaped originals and translated code from the backend", () => {
+    const figure = pair('&lt;img src="https://example.com/chart.png" alt="Chart"&gt;', "");
+    const code = pair("Returns `Option&lt;Vec&lt;String&gt;&gt;` if x &lt; y.",
+      "<p>当 x &lt; y 时返回 Option&lt;Vec&lt;String&gt;&gt;。</p>");
+    const bi = renderTranslation(item(figure + code));
+    expect(bi.querySelectorAll(".translation-paragraph")).toHaveLength(2);
+    expect(bi.querySelector(".paragraph-original img")?.getAttribute("src"))
+      .toBe("https://example.com/chart.png");
+    expect(bi.querySelector(".paragraph-original code")?.textContent).toBe("Option<Vec<String>>");
+    expect(bi.querySelectorAll(".paragraph-translated")[1].textContent)
+      .toBe("当 x < y 时返回 Option<Vec<String>>。");
+  });
+
   it("preserves source text and both translations through Markdown and HTML rendering", () => {
     const prose = "The first paragraph has **important words** and `inline_code`.";
     const quote = "> The second paragraph is a quoted conclusion.";
