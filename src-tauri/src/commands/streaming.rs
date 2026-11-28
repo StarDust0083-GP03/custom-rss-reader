@@ -5,7 +5,7 @@ use tauri::State;
 use tauri::{AppHandle, Emitter};
 
 use crate::ai::activity::{current_ai_task, with_ai_task, AiTaskSpec};
-use crate::ai::service::{is_html_content, AiService, LlmAiService};
+use crate::ai::service::{is_html_content, strip_markdown_images, AiService, LlmAiService};
 use crate::ai::AiConfig;
 use crate::content_processor::clean_markdown;
 use crate::error::{AppError, Result};
@@ -504,46 +504,6 @@ fn find_matching_div_close(html: &str) -> Option<usize> {
         }
     }
     None
-}
-
-/// Remove markdown image syntax `![alt](url)` from a string. Handles
-/// parentheses nested inside the URL (e.g. `![a](img(1).png)`) via depth
-/// counting. Case: `![` … `](` … `)`.
-fn strip_markdown_images(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let len = s.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-    while i < len {
-        // Look for "!["
-        if bytes[i] == b'!' && i + 1 < len && bytes[i + 1] == b'[' {
-            // Find "](" following the alt text
-            let after = &s[i + 2..];
-            if let Some(close_bracket) = after.find("](") {
-                let url_start = i + 2 + close_bracket + 2;
-                // Depth-count parens to the closing ")"
-                let mut depth = 1usize;
-                let mut j = url_start;
-                while j < len && depth > 0 {
-                    if bytes[j] == b'(' {
-                        depth += 1;
-                    } else if bytes[j] == b')' {
-                        depth -= 1;
-                    }
-                    j += 1;
-                }
-                if depth == 0 {
-                    i = j; // skip the entire ![alt](url)
-                    continue;
-                }
-            }
-        }
-        let ch = s[i..].chars().next().unwrap_or(' ');
-        let n = ch.len_utf8();
-        out.push_str(&s[i..i + n]);
-        i += n;
-    }
-    out
 }
 
 /// Remove `<img ...>` tags from a string (case-insensitive).
