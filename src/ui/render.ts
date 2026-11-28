@@ -629,12 +629,13 @@ export function renderItemDetail(item: FeedItem, opts: RenderDetailOptions = {})
     // falls out of the two-column grid and renders full-width — normalize
     // before the markdown pass moves any content around.
     bilingualEl.querySelectorAll(".paragraph-original").forEach((orig) => {
-      if (orig.parentElement?.classList.contains("translation-paragraph")) return;
+      const parent = orig.parentElement;
+      if (!parent || parent.classList.contains("translation-paragraph")) return;
       const translated = orig.nextElementSibling;
       if (!translated?.classList.contains("paragraph-translated")) return;
       const wrapper = document.createElement("div");
       wrapper.className = "translation-paragraph";
-      orig.parentElement.insertBefore(wrapper, orig);
+      parent.insertBefore(wrapper, orig);
       wrapper.appendChild(orig);
       wrapper.appendChild(translated);
     });
