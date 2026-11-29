@@ -151,6 +151,10 @@ rss-reader/
 2. Choose a location to save the OPML file
 3. All subscriptions will be exported with their settings
 
+### Exporting Favorites as Browser Bookmarks
+
+Choose **Export Favorites as Bookmarks** from the sidebar menu and save the HTML file. In Chrome, Edge, or Firefox, open the bookmark manager and import that file. All favorites with an HTTP or HTTPS link are exported, regardless of the active feed or filter.
+
 ### Refreshing Feeds
 
 - Click the "↻" button to refresh all subscriptions

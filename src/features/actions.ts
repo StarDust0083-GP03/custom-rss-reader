@@ -509,6 +509,17 @@ export async function exportOpml() {
   }
 }
 
+export async function exportFavoriteBookmarks() {
+  try {
+    const count = await invoke<number | null>("export_favorite_bookmarks");
+    if (count !== null) {
+      toastSuccess("Bookmarks exported: " + count);
+    }
+  } catch (error) {
+    toastError("Failed to export bookmarks: " + error);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Add-feed modal
 // ---------------------------------------------------------------------------

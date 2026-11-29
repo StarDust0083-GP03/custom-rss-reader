@@ -21,6 +21,7 @@ import {
   searchItems,
   importOpml,
   exportOpml,
+  exportFavoriteBookmarks,
   openAddFeedModal,
   closeAddFeedModal,
   addSubscription,
@@ -160,6 +161,7 @@ async function init() {
   const menuActionHandlers: Record<string, () => void> = {
     "import-opml": () => importOpml(),
     "export-opml": () => exportOpml(),
+    "export-bookmarks": () => exportFavoriteBookmarks(),
     "mark-all-read": () => markAllAsRead(),
     "chroma-settings": () => openChromaSettingsModal(),
     "classify": () => { if (S.selectedItem) classifyItem(S.selectedItem); },

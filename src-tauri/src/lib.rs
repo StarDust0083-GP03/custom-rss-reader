@@ -111,6 +111,7 @@ pub fn run() {
             fetch_website_markdown,
             import_opml,
             export_opml,
+            export_favorite_bookmarks,
             // Item commands
             get_items,
             search_items,
