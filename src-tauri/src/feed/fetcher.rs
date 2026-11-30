@@ -239,7 +239,7 @@ impl FeedFetcher {
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 fn build_client(website_only: bool) -> Result<Client> {
-    let mut builder = Client::builder()
+    let mut builder = crate::http_proxy::client_builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(30))

@@ -545,7 +545,7 @@ pub struct LlmAiService {
 impl LlmAiService {
     pub fn new(config: AiConfig) -> Result<Self> {
         config.is_valid()?;
-        let client = reqwest::Client::builder()
+        let client = crate::http_proxy::client_builder()
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| AppError::Internal(format!("Failed to build HTTP client: {}", e)))?;

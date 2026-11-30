@@ -368,7 +368,8 @@ async fn file_sha256(path: &Path) -> anyhow::Result<String> {
 
 /// Stream a URL to a temp file, validate its SHA-256, then rename it.
 async fn download_file(url: &str, dest: &Path, expected_sha256: &str) -> anyhow::Result<()> {
-    let mut response = reqwest::Client::new()
+    let mut response = crate::http_proxy::client_builder()
+        .build()?
         .get(url)
         .timeout(std::time::Duration::from_secs(600))
         .send()

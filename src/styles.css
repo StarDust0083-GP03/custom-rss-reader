@@ -1649,6 +1649,27 @@ body::after {
     overflow-y: auto;
 }
 
+#proxy-settings {
+    position: fixed;
+    margin: auto;
+    border: 1px solid var(--border-color);
+    border-top: 3px solid var(--accent-color);
+    color: var(--text-primary);
+}
+
+#proxy-settings::backdrop {
+    background: rgba(28, 22, 15, 0.45);
+}
+
+#proxy-help {
+    margin: 0 0 1.25rem;
+    color: var(--text-secondary);
+}
+
+#proxy-error {
+    color: var(--danger-color);
+}
+
 .close-modal {
     position: absolute;
     top: 0.65rem;

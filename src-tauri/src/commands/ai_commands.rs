@@ -381,7 +381,7 @@ fn save_ai_config(config: &AiConfig) -> Result<()> {
 }
 
 /// Write secret-bearing configuration with a private mode and atomic replace.
-fn write_private_atomic(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_private_atomic(path: &Path, contents: &str) -> Result<()> {
     let temp_file = path.with_extension("json.tmp");
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);

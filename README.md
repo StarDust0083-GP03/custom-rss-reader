@@ -160,6 +160,10 @@ Choose **Export Favorites as Bookmarks** from the sidebar menu and save the HTML
 - Click the "↻" button to refresh all subscriptions
 - Items are automatically deduplicated using GUIDs
 
+### HTTP Proxy
+
+Open **HTTP Proxy…** from the sidebar menu, enable the custom proxy, and enter an HTTP or HTTPS URL (for example, `http://127.0.0.1`) and an optional port (for example, `7890`). The separate port takes precedence over a port in the URL. Save and restart the app to apply changes. The setting covers feed and article fetching, AI requests, and model downloads; it does not change ChromaDB, WebView resources, or the external browser. With the custom proxy disabled, the app keeps its default system proxy behavior.
+
 ## AI Features (optional)
 
 Configure an OpenAI-compatible API (default: DeepSeek) via the **AI** button in the detail panel.
