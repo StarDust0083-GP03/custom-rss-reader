@@ -8,6 +8,7 @@ mod content_processor;
 mod database;
 mod error;
 mod feed;
+mod http_proxy;
 mod models;
 mod repositories;
 mod services;
@@ -38,6 +39,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            http_proxy::initialize()?;
             // Initialize database
             let pool = tauri::async_runtime::block_on(async {
                 init_database()
@@ -111,6 +113,9 @@ pub fn run() {
             fetch_website_markdown,
             import_opml,
             export_opml,
+            export_favorite_bookmarks,
+            http_proxy::get_http_proxy_config,
+            http_proxy::set_http_proxy_config,
             // Item commands
             get_items,
             search_items,

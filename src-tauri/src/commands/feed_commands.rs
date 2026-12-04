@@ -144,6 +144,83 @@ pub async fn export_opml(state: State<'_, AppState>, file_path: String) -> Resul
     Ok(())
 }
 
+/// Export all favorites, independent of the active list filter or page.
+#[tauri::command]
+pub async fn export_favorite_bookmarks(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<usize>> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let favorites = state.feed_repo.get_favorites(None, i64::MAX, 0).await?;
+    let (html, count) = generate_bookmarks(
+        favorites.iter().filter_map(|item| {
+            item.link.as_deref().map(|link| (item.title.as_str(), link))
+        }),
+    );
+    if count == 0 {
+        return Err(AppError::OperationFailed(
+            "No favorites with web links to export".into(),
+        ));
+    }
+
+    // Keep the destination under the user's control, not an IPC argument.
+    let destination = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Export Favorites as Bookmarks")
+            .set_file_name("rss-reader-favorites.html")
+            .add_filter("Browser bookmarks", &["html"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Failed to open save dialog: {e}")))?;
+    let Some(destination) = destination else {
+        return Ok(None);
+    };
+    let path = destination
+        .into_path()
+        .map_err(|e| AppError::Internal(format!("Invalid export path: {e}")))?;
+    tokio::fs::write(path, html)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to write bookmarks: {e}")))?;
+
+    Ok(Some(count))
+}
+
+fn generate_bookmarks<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> (String, usize) {
+    use std::fmt::Write;
+
+    let mut html = String::from(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+         <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+         <TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n\
+         <DL><p>\n    <DT><H3>RSS Reader Favorites</H3>\n    <DL><p>\n",
+    );
+    let mut count = 0;
+    for (title, link) in entries {
+        let Ok(url) = reqwest::Url::parse(link) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            continue;
+        }
+        let title = if title.trim().is_empty() { url.as_str() } else { title };
+        writeln!(
+            html,
+            "        <DT><A HREF=\"{}\">{}</A>",
+            escape_xml(url.as_str()),
+            escape_xml(title),
+        )
+        .unwrap();
+        count += 1;
+    }
+    html.push_str("    </DL><p>\n</DL><p>\n");
+    (html, count)
+}
+
 // ---- OPML parsing/generation ----
 
 /// Parse a 2.0 OPML document and extract subscriptions. Returns an error
@@ -287,6 +364,31 @@ fn escape_xml(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bookmarks_export_escapes_titles_and_uses_only_web_urls() {
+        let (html, count) = generate_bookmarks([
+            ("读 & <写> \"tips\"", "https://example.com/article?a=1&b=2"),
+            ("", "http://example.net/"),
+            ("not a browser link", "javascript:alert(1)"),
+            ("relative", "/article"),
+        ]);
+        assert_eq!(count, 2);
+        assert!(html.starts_with("<!DOCTYPE NETSCAPE-Bookmark-file-1>"));
+        let doc = scraper::Html::parse_document(&html);
+        let links = scraper::Selector::parse("dt a").unwrap();
+        let entries: Vec<_> = doc
+            .select(&links)
+            .map(|a| (a.text().collect::<String>(), a.value().attr("href").unwrap()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("读 & <写> \"tips\"".to_string(), "https://example.com/article?a=1&b=2"),
+                ("http://example.net/".to_string(), "http://example.net/"),
+            ]
+        );
+    }
 
     #[test]
     fn test_parse_opml_basic() {

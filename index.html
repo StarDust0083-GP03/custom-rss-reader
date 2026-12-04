@@ -23,6 +23,8 @@
                 <div id="sidebar-menu" class="dropdown-menu">
                     <button type="button" class="dropdown-item" data-action="import-opml">Import OPML</button>
                     <button type="button" class="dropdown-item" data-action="export-opml">Export OPML</button>
+                    <button type="button" class="dropdown-item" data-action="export-bookmarks">Export Favorites as Bookmarks</button>
+                    <button type="button" class="dropdown-item" data-action="proxy-settings">HTTP Proxy…</button>
                 </div>
                 </div>
 
@@ -325,5 +327,28 @@
                 </div>
             </div>
         </div>
+        <dialog id="proxy-settings" class="modal-content" aria-labelledby="proxy-title" aria-describedby="proxy-help">
+            <h2 id="proxy-title">HTTP Proxy</h2>
+            <p id="proxy-help">Routes feeds, article fetching, AI requests, and model downloads through your proxy. Restart the app after saving.</p>
+            <form id="proxy-form">
+                <div class="form-group">
+                    <label><input type="checkbox" id="proxy-enabled" /> Use a custom proxy</label>
+                </div>
+                <div class="form-group">
+                    <label for="proxy-url">Proxy URL</label>
+                    <input type="url" id="proxy-url" placeholder="http://127.0.0.1" spellcheck="false" autocomplete="off" required />
+                </div>
+                <div class="form-group">
+                    <label for="proxy-port">Port (optional)</label>
+                    <input type="number" id="proxy-port" placeholder="7890" min="1" max="65535" />
+                    <small>Leave blank to use the port in the URL or its protocol default.</small>
+                </div>
+                <p id="proxy-error" role="alert" hidden></p>
+                <div class="form-actions">
+                    <button type="submit">Save</button>
+                    <button type="button" class="cancel-btn">Cancel</button>
+                </div>
+            </form>
+        </dialog>
     </body>
 </html>

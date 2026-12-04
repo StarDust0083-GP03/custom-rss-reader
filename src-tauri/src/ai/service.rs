@@ -159,6 +159,15 @@ impl LlmGate {
 // Chat API types (private to this module)
 // ---------------------------------------------------------------------------
 
+/// What to do when the model hits its output limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Truncation {
+    /// The content is the result: a length-limited answer is unusable.
+    Reject,
+    /// Only reachability matters (connection test).
+    Allow,
+}
+
 #[derive(Clone, serde::Serialize)]
 struct ChatMessage {
     role: String,
@@ -183,12 +192,24 @@ struct ChatResponse {
 #[derive(serde::Deserialize)]
 struct ChatChoice {
     message: ChatResponseMessage,
+    /// Why the model stopped. `"length"` means the output was cut off
+    /// mid-answer, which must never be cached as a finished translation.
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
 struct ChatResponseMessage {
     content: String,
 }
+
+/// Token budgets for the small single-call tasks. Reasoning models spend
+/// part of the budget on their chain of thought before the answer starts,
+/// and a truncated answer is now a FAILED request — so these budgets must
+/// leave room for the reasoning overhead, not just the answer.
+pub const CLASSIFY_MAX_TOKENS: u32 = 1_500;
+pub const CLASSIFY_BATCH_MAX_TOKENS: u32 = 8_000;
+pub const RECOMMEND_MAX_TOKENS: u32 = 3_000;
 
 /// Categories of LLM/HTTP failures. Drives the retry policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +218,249 @@ enum LlmErrorKind {
     Transient,
     /// Non-retryable: 4xx (auth, bad request, not found) and parse errors
     Permanent,
+}
+
+// ---------------------------------------------------------------------------
+// Bilingual-structure helpers
+//
+// Reasoning models such as MiniMax-M2.7 produce unstable output: a
+// multi-paragraph block may come back as ONE bilingual pair (with paragraphs
+// of the source silently dropped), and a request that runs out of output
+// budget comes back truncated (finish_reason=length) with an unclosed pair.
+// Accepting either as success caches a broken or incomplete translation for
+// the cache's whole lifetime.
+// ---------------------------------------------------------------------------
+
+/// Largest LLM response body accepted (bytes).
+const MAX_LLM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// How many times a block may be halved before truncation is reported.
+const MAX_SPLIT_DEPTH: usize = 2;
+
+/// Shortest single paragraph worth splitting mid-sentence.
+const MIN_SPLITTABLE_CHARS: usize = 600;
+
+/// Assemble the original and the HTML locally; the provider returns only text.
+fn render_translation(block: &str, answer: &str) -> Result<String> {
+    use std::fmt::Write;
+
+    let invalid = |reason: &str| {
+        AppError::OperationFailed(format!("Invalid translation response: {reason}"))
+    };
+    let answer = answer.trim();
+    let answer = answer
+        .strip_prefix("```json\n")
+        .or_else(|| answer.strip_prefix("```\n"))
+        .and_then(|body| body.strip_suffix("```"))
+        .unwrap_or(answer);
+    let translations: Vec<(usize, String)> =
+        serde_json::from_str(answer).map_err(|_| invalid("expected a JSON array of ID/text pairs"))?;
+    let originals = source_paragraphs(block);
+    if translations.len() != originals.len() {
+        return Err(invalid("missing or extra paragraphs"));
+    }
+
+    let mut out = String::new();
+    for (index, (original, (id, translated))) in originals.iter().zip(translations).enumerate() {
+        if id != index + 1 {
+            return Err(invalid("paragraph IDs must be consecutive and in source order"));
+        }
+        let translated = strip_markdown_images(&translated);
+        let translated = if is_image_only(original) {
+            String::new()
+        } else {
+            if is_empty_image_label(translated.trim()) || is_image_only(&translated) {
+                return Err(invalid("empty translation for a text paragraph"));
+            }
+            // The reader re-renders bare text as Markdown; an HTML paragraph
+            // keeps these escaped code symbols literal through that pass.
+            format!("<p>{}</p>", escape_translation_text(translated.trim()))
+        };
+        writeln!(
+            out,
+            r#"<div class="translation-paragraph"><div class="paragraph-original">{}</div><div class="paragraph-translated">{translated}</div></div>"#,
+            escape_translation_text(original),
+        )
+        .unwrap();
+    }
+    Ok(out)
+}
+
+fn escape_translation_text(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn is_image_only(source: &str) -> bool {
+    let prose = strip_markdown_images(source);
+    if prose != source && is_empty_image_label(prose.trim()) {
+        return true;
+    }
+    if !prose.contains('<') {
+        return false;
+    }
+    let html = scraper::Html::parse_fragment(&prose);
+    let img = scraper::Selector::parse("img").unwrap();
+    html.select(&img).next().is_some()
+        && is_empty_image_label(html.root_element().text().collect::<String>().trim())
+}
+
+/// The visible text of a linked image may be just the link's empty label
+/// after HTML parsing and Markdown image removal.
+fn is_empty_image_label(text: &str) -> bool {
+    text.is_empty()
+        || text.strip_prefix("[](").is_some_and(|destination| {
+            markdown_destination_end(destination) == Some(destination.len())
+        })
+}
+
+/// End of a Markdown destination after its opening `(`, including the closing `)`.
+fn markdown_destination_end(destination: &str) -> Option<usize> {
+    let mut depth = 1;
+    for (i, byte) in destination.bytes().enumerate() {
+        if byte == b'(' {
+            depth += 1;
+        } else if byte == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+    }
+    None
+}
+
+/// Remove markdown image syntax `![alt](url)` from a string, including
+/// destinations with balanced parentheses (e.g. `![a](img(1).png)`).
+pub(crate) fn strip_markdown_images(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let len = s.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        // Look for "!["
+        if bytes[i] == b'!' && i + 1 < len && bytes[i + 1] == b'[' {
+            // Find "](" following the alt text
+            let after = &s[i + 2..];
+            if let Some(close_bracket) = after.find("](") {
+                let url_start = i + 2 + close_bracket + 2;
+                if let Some(end) = markdown_destination_end(&s[url_start..]) {
+                    i = url_start + end;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        let n = ch.len_utf8();
+        out.push_str(&s[i..i + n]);
+        i += n;
+    }
+    out
+}
+
+/// Blank lines separate paragraphs in both the prompt and the result.
+fn source_paragraphs(block: &str) -> Vec<&str> {
+    let mut paragraphs = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    for line in block.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            let paragraph = block[start..offset].trim();
+            if !paragraph.is_empty() {
+                paragraphs.push(paragraph);
+            }
+            start = offset + line.len();
+        }
+        offset += line.len();
+    }
+    let tail = block[start..].trim();
+    if !tail.is_empty() {
+        paragraphs.push(tail);
+    }
+    paragraphs
+}
+
+fn is_truncation_error(error: &AppError) -> bool {
+    matches!(error, AppError::OperationFailed(message) if message.contains("truncated (finish_reason=length)"))
+}
+
+/// Split a block in half at a paragraph boundary, or `None` when it is too
+/// short to split usefully.
+///
+/// Indices are BYTES throughout: the block is cut with `str::split_at`, which
+/// requires a char boundary. Computing the boundary in characters would cut
+/// CJK text at the wrong place and could panic when the byte index landed
+/// inside a character.
+fn split_for_translation(block: &str) -> Option<(String, String)> {
+    let total_bytes = block.len();
+    let mut boundaries: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
+    for line in block.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim().is_empty() {
+            boundaries.push(offset);
+        }
+    }
+
+    let target = total_bytes / 2;
+    let split_at = boundaries
+        .iter()
+        .copied()
+        .filter(|&position| {
+            !block[..position].trim().is_empty() && !block[position..].trim().is_empty()
+        })
+        .min_by_key(|position| position.abs_diff(target))
+        .or_else(|| {
+            if block.chars().count() < MIN_SPLITTABLE_CHARS {
+                return None;
+            }
+            // No usable paragraph break: fall back to the last char boundary
+            // before the middle, then to a word boundary there.
+            let safe = block
+                .char_indices()
+                .map(|(index, _)| index)
+                .take_while(|index| *index < target)
+                .last()
+                .unwrap_or(0);
+            block[..safe].rfind(' ')
+        })?;
+    if split_at == 0 || split_at >= total_bytes {
+        return None;
+    }
+    let (first, second) = block.split_at(split_at);
+    if first.trim().is_empty() || second.trim().is_empty() {
+        return None;
+    }
+    Some((first.to_string(), second.to_string()))
+}
+
+/// Read a response body, refusing anything past `limit`.
+///
+/// `reqwest::Response::json()` buffers without a bound; the reader must not
+/// let one bad endpoint decide how much memory the app uses.
+async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    if let Some(length) = response.content_length() {
+        if length as usize > limit {
+            return Err(AppError::OperationFailed(format!(
+                "response body of {} bytes exceeds the {} byte limit",
+                length, limit
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| AppError::Network(format!("failed to read response body: {}", e)))?
+    {
+        if body.len() + chunk.len() > limit {
+            return Err(AppError::OperationFailed(format!(
+                "response body exceeds the {} byte limit",
+                limit
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -256,6 +520,10 @@ pub trait AiService: Send + Sync {
     /// streaming pipeline) can chunk content consistently with what the
     /// service would do internally.
     fn config_max_chars(&self) -> usize;
+
+    /// The model identifier, so a cached translation can record which model
+    /// produced it.
+    fn config_model(&self) -> String;
 }
 
 /// Shared, replaceable AI service used by commands and the feed pipeline.
@@ -277,7 +545,7 @@ pub struct LlmAiService {
 impl LlmAiService {
     pub fn new(config: AiConfig) -> Result<Self> {
         config.is_valid()?;
-        let client = reqwest::Client::builder()
+        let client = crate::http_proxy::client_builder()
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| AppError::Internal(format!("Failed to build HTTP client: {}", e)))?;
@@ -292,18 +560,29 @@ impl LlmAiService {
 
     /// Send an interactive chat completion request.
     async fn send_request(&self, request: &ChatRequest) -> Result<String> {
-        self.send_request_with_priority(request, true).await
+        self.send_request_with_priority(request, true, Truncation::Reject).await
     }
 
     /// Send a background request, behind interactive work in the queue.
     async fn send_request_background(&self, request: &ChatRequest) -> Result<String> {
-        self.send_request_with_priority(request, false).await
+        self.send_request_with_priority(request, false, Truncation::Reject).await
+    }
+
+    /// Reachability probe: any answer proves the endpoint, key and model work.
+    ///
+    /// A reasoning model spends a few tokens of its chain of thought before
+    /// the requested word, so the reply can hit the token limit before it
+    /// says anything. Failing the probe for that would report a working
+    /// configuration as broken.
+    async fn send_request_probe(&self, request: &ChatRequest) -> Result<String> {
+        self.send_request_with_priority(request, true, Truncation::Allow).await
     }
 
     async fn send_request_with_priority(
         &self,
         request: &ChatRequest,
         priority: bool,
+        truncation: Truncation,
     ) -> Result<String> {
         let _permit = llm_acquire(priority).await;
 
@@ -338,62 +617,37 @@ impl LlmAiService {
             )));
         }
 
-        let chat_response: ChatResponse = response
-            .json()
+        // Bound the body: a misconfigured base URL can answer with a
+        // multi-megabyte HTML page, and `json()` would buffer all of it.
+        let body = read_bounded(response, MAX_LLM_RESPONSE_BYTES)
             .await
+            .map_err(|e| AppError::Parse(format!("Failed to read LLM response: {}", e)))?;
+        let chat_response: ChatResponse = serde_json::from_slice(&body)
             .map_err(|e| AppError::Parse(format!("Failed to parse LLM response: {}", e)))?;
 
-        chat_response
+        let choice = chat_response
             .choices
             .into_iter()
             .next()
-            .map(|c| strip_think_tags(&c.message.content))
-            .ok_or_else(|| AppError::Parse("LLM returned no choices".into()))
-    }
+            .ok_or_else(|| AppError::Parse("LLM returned no choices".into()))?;
 
-    /// Build the (system, user) prompt pair for translating a single block.
-    fn build_translation_prompts(
-        &self,
-        block: &str,
-        source_lang: &str,
-        target_lang: &str,
-        is_html: bool,
-    ) -> (String, String) {
-        let system_prompt = if is_html {
-            format!(
-                "You are a professional translator. Translate the following HTML content from {} to {}.\n\
-                CRITICAL RULES:\n\
-                1. ONLY translate the text provided below. Do NOT add, generate, or retrieve any content from your training data or external knowledge.\n\
-                2. Preserve ALL HTML tags from the original exactly as they are. Do not modify, remove, or add any HTML tags.\n\
-                3. Do NOT generate any HTML structure, CSS classes, or UI elements that were not in the original.\n\
-                4. If the content is just a short snippet or summary, translate ONLY that snippet — do not expand it into a full article.\n\
-                Output format:\n\
-                <div class=\"translation-paragraph\">\n\
-                <div class=\"paragraph-original\">[ORIGINAL]</div>\n\
-                <div class=\"paragraph-translated\">[TRANSLATED]</div>\n\
-                </div>\n\
-                Replace [ORIGINAL] with the original text and [TRANSLATED] with the translation.\
-                Keep all HTML tags from the original inside the paragraph-original div.\
-                The translated version should contain clean text (no HTML tags).",
-                source_lang, target_lang
-            )
-        } else {
-            format!(
-                "You are a professional translator. Translate the following text from {} to {}.\n\
-                The text may contain Markdown formatting (**bold**, [links](url), # headings, etc.).\n\
-                CRITICAL RULES:\n\
-                1. In the paragraph-original div, PRESERVE all Markdown formatting syntax exactly as-is.\n\
-                2. In the paragraph-translated div, output only clean translated text — do NOT add HTML or Markdown formatting.\n\
-                3. Do NOT wrap the content in HTML tags like <p> or <span>.\n\
-                Output format:\n\
-                <div class=\"translation-paragraph\">\n\
-                <div class=\"paragraph-original\">[ORIGINAL]</div>\n\
-                <div class=\"paragraph-translated\">[TRANSLATED]</div>\n\
-                </div>",
-                source_lang, target_lang
-            )
-        };
-        (system_prompt, block.to_string())
+        // A truncated answer is a FAILED request, not a short translation.
+        // Returning it as success cached half a paragraph as the article's
+        // finished translation: an unclosed pair with no translated side,
+        // persisted and then served from cache.
+        if choice.finish_reason.as_deref() == Some("length") && truncation == Truncation::Reject {
+            let budget = request.max_tokens.unwrap_or_default();
+            let source_chars: usize = request
+                .messages
+                .iter()
+                .map(|message| message.content.chars().count())
+                .sum();
+            return Err(AppError::OperationFailed(format!(
+                "LLM response was truncated (finish_reason=length) for a {source_chars}-character request with max_tokens={budget}. Reasoning models spend part of the budget on their chain of thought before the answer starts; raise max_tokens or lower max_chars_per_segment."
+            )));
+        }
+
+        Ok(strip_think_tags(&choice.message.content))
     }
 
     /// Classify a network/HTTP error as transient (retry) or permanent (give up).
@@ -440,6 +694,47 @@ impl LlmAiService {
         }
         Err(last_err.unwrap_or_else(|| AppError::Internal("retry loop exited unexpectedly".into())))
     }
+
+    /// Ask for a block and recover from truncation or paragraph collapse.
+    ///
+    /// `call` is the request function, injected so the recovery behaviour can
+    /// be tested without a network.
+    async fn translate_with_recovery<F, Fut>(
+        &self,
+        block: &str,
+        depth: usize,
+        call: F,
+    ) -> Result<String>
+    where
+        F: Fn(String) -> Fut + Clone,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
+        let error = match call(block.to_string()).await {
+            Ok(answer) => match render_translation(block, &answer) {
+                Ok(html) => return Ok(html),
+                Err(error) => error,
+            },
+            Err(error) if is_truncation_error(&error) => error,
+            Err(error) => return Err(error),
+        };
+
+        if depth >= MAX_SPLIT_DEPTH {
+            return Err(error);
+        }
+        let Some((first, second)) = split_for_translation(block) else {
+            return Err(error);
+        };
+        println!(
+            "[translate] block of {} chars failed validation ({error}); splitting into {} + {}",
+            block.chars().count(),
+            first.chars().count(),
+            second.chars().count()
+        );
+        let second_call = call.clone();
+        let a = Box::pin(self.translate_with_recovery(&first, depth + 1, call)).await?;
+        let b = Box::pin(self.translate_with_recovery(&second, depth + 1, second_call)).await?;
+        Ok(format!("{a}\n{b}"))
+    }
 }
 
 #[async_trait]
@@ -473,32 +768,39 @@ impl AiService for LlmAiService {
         block: &str,
         source_lang: &str,
         target_lang: &str,
-        is_html: bool,
+        _is_html: bool,
     ) -> Result<String> {
-        let (system_prompt, user_prompt) =
-            self.build_translation_prompts(block, source_lang, target_lang, is_html);
-
-        let model = self.config.model.clone();
-        let max_tokens = self.config.max_tokens;
-        let temperature = self.config.temperature;
-
-        self.with_retry(|| async {
-            let req = ChatRequest {
-                model: model.clone(),
+        let system = format!(
+            "Translate only the supplied text from {source_lang} to {target_lang}. \
+             The input is a JSON array of [paragraph ID, source text] pairs. \
+             Return only a JSON array of [paragraph ID, translated text] pairs, in the same order \
+             and with exactly the same IDs, for example [[1,\"译文\"],[2,\"\"]]. \
+             Translate the prose; preserve literal code and symbols as text. \
+             Do not copy the source, emit HTML or Markdown, or merge or omit paragraphs. \
+             Return an empty string only for a paragraph consisting solely of images."
+        );
+        self.translate_with_recovery(block, 0, move |part| {
+            let numbered: Vec<_> = source_paragraphs(&part)
+                .into_iter()
+                .enumerate()
+                .map(|(index, source)| (index + 1, source))
+                .collect();
+            let request = ChatRequest {
+                model: self.config.model.clone(),
                 messages: vec![
                     ChatMessage {
                         role: "system".into(),
-                        content: system_prompt.clone(),
+                        content: system.clone(),
                     },
                     ChatMessage {
                         role: "user".into(),
-                        content: user_prompt.clone(),
+                        content: serde_json::to_string(&numbered).expect("IDs and strings serialize"),
                     },
                 ],
-                max_tokens,
-                temperature,
+                max_tokens: self.config.max_tokens,
+                temperature: self.config.temperature,
             };
-            self.send_request(&req).await
+            async move { self.with_retry(|| self.send_request(&request)).await }
         })
         .await
     }
@@ -539,7 +841,7 @@ impl AiService for LlmAiService {
                     content: user_message,
                 },
             ],
-            max_tokens: Some(200),
+            max_tokens: Some(CLASSIFY_MAX_TOKENS),
             temperature: Some(0.1),
         };
 
@@ -578,7 +880,7 @@ impl AiService for LlmAiService {
                     content: user_message,
                 },
             ],
-            max_tokens: Some(2000),
+            max_tokens: Some(CLASSIFY_BATCH_MAX_TOKENS),
             temperature: Some(0.1),
         };
 
@@ -620,7 +922,7 @@ impl AiService for LlmAiService {
                     content: user_message,
                 },
             ],
-            max_tokens: Some(600),
+            max_tokens: Some(RECOMMEND_MAX_TOKENS),
             temperature: Some(0.3),
         };
 
@@ -645,11 +947,15 @@ impl AiService for LlmAiService {
             temperature: Some(0.0),
         };
 
-        self.send_request(&req).await
+        self.send_request_probe(&req).await
     }
 
     fn config_max_chars(&self) -> usize {
         self.max_chars()
+    }
+
+    fn config_model(&self) -> String {
+        self.config.model.clone()
     }
 }
 
@@ -1847,4 +2153,116 @@ mod tests {
         };
         assert!(config.is_valid().is_err());
     }
+
+    // ---------------------------------------------------------------------
+    // Bilingual structure: marking, validation, collapse recovery
+    // ---------------------------------------------------------------------
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn service() -> LlmAiService {
+        LlmAiService::new(AiConfig {
+            api_key: "test-key".into(),
+            base_url: "https://example.invalid/v1".into(),
+            model: "test-model".into(),
+            max_tokens: Some(16_000),
+            temperature: None,
+            max_chars_per_segment: Some(3_000),
+        })
+        .expect("service")
+    }
+
+    fn pair_count(html: &str) -> usize {
+        let doc = scraper::Html::parse_fragment(html);
+        assert!(doc.errors.is_empty(), "{:?}", doc.errors);
+        doc.select(&scraper::Selector::parse("div.paragraph-original").unwrap())
+            .count()
+    }
+
+    #[test]
+    fn rendering_preserves_code_angles_and_images_without_html_repair() {
+        let source = "Before the image.\n\n[![chart](chart.png)](full.png)\n\n<img src=\"photo.png\">\n\nThe result is `Option<Vec<String>>` if x < y.";
+        let html = render_translation(
+            source,
+            r#"[[1,"图像前。"],[2,""],[3,""],[4,"当 x < y 时返回 Option<Vec<String>>。"]]"#,
+        )
+        .unwrap();
+        assert_eq!(pair_count(&html), 4);
+        let doc = scraper::Html::parse_fragment(&html);
+        let originals = scraper::Selector::parse(".paragraph-original").unwrap();
+        assert_eq!(
+            doc.select(&originals)
+                .map(|el| el.text().collect::<String>())
+                .collect::<Vec<_>>(),
+            source_paragraphs(source),
+        );
+        assert!(html.contains("当 x &lt; y 时返回 Option&lt;Vec&lt;String&gt;&gt;。"));
+    }
+
+    #[test]
+    fn invalid_answers_do_not_turn_into_finished_translations() {
+        let source = "Before the image.\n\nRead this ![chart](chart.png)";
+        for answer in [
+            r#"[[1,"第一段"]]"#,
+            r#"[[1,"第一段"],[1,"重复"]]"#,
+            r#"[[2,"第二段"],[1,"第一段"]]"#,
+            r#"[[1,"第一段"],[2,""]]"#,
+            r#"[[1,"第一段"],[2,"![chart](chart.png)"]]"#,
+            r#"[[1,"第一段"],[2,"<img src='chart.png'>"]]"#,
+            "Not JSON",
+        ] {
+            assert!(render_translation(source, answer).is_err(), "{answer}");
+        }
+        assert!(render_translation(source, r#"[[1,"第一段"],[2,"第二段"]]"#).is_ok());
+    }
+
+    #[tokio::test]
+    async fn short_blocks_recover_from_missing_paragraphs() {
+        let source = "First paragraph.\n\nSecond paragraph.";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let result = service()
+            .translate_with_recovery(source, 0, move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Ok(r#"[[1,"译文"]]"#.to_string()) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(pair_count(&result), 2);
+        assert!(result.find("First paragraph.").unwrap() < result.find("Second paragraph.").unwrap());
+    }
+
+    #[tokio::test]
+    async fn truncation_recovers_without_saving_a_partial_answer() {
+        let source = format!("第一段 {}\n\n第二段 {}", "内容".repeat(200), "内容".repeat(200));
+        let (a, b) = split_for_translation(&source).unwrap();
+        assert_eq!(format!("{a}{b}"), source);
+        assert_eq!(source_paragraphs(&a).len(), 1);
+        assert_eq!(source_paragraphs(&b).len(), 1);
+        let result = service()
+            .translate_with_recovery(&source, 0, |part| async move {
+                if source_paragraphs(&part).len() > 1 {
+                    Err(AppError::OperationFailed(
+                        "LLM response was truncated (finish_reason=length)".into(),
+                    ))
+                } else {
+                    Ok(r#"[[1,"译文"]]"#.to_string())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(pair_count(&result), 2);
+    }
+
+    #[tokio::test]
+    async fn exhausted_recovery_rejects_an_incomplete_answer() {
+        let result = service()
+            .translate_with_recovery("First paragraph.\n\nSecond paragraph.", MAX_SPLIT_DEPTH, |_| async {
+                Ok(r#"[[1,"只有第一段"]]"#.to_string())
+            })
+            .await;
+        assert!(result.is_err());
+    }
+
 }

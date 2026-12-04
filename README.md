@@ -151,10 +151,18 @@ rss-reader/
 2. Choose a location to save the OPML file
 3. All subscriptions will be exported with their settings
 
+### Exporting Favorites as Browser Bookmarks
+
+Choose **Export Favorites as Bookmarks** from the sidebar menu and save the HTML file. In Chrome, Edge, or Firefox, open the bookmark manager and import that file. All favorites with an HTTP or HTTPS link are exported, regardless of the active feed or filter.
+
 ### Refreshing Feeds
 
 - Click the "↻" button to refresh all subscriptions
 - Items are automatically deduplicated using GUIDs
+
+### HTTP Proxy
+
+Open **HTTP Proxy…** from the sidebar menu, enable the custom proxy, and enter an HTTP or HTTPS URL (for example, `http://127.0.0.1`) and an optional port (for example, `7890`). The separate port takes precedence over a port in the URL. Save and restart the app to apply changes. The setting covers feed and article fetching, AI requests, and model downloads; it does not change ChromaDB, WebView resources, or the external browser. On macOS, saved reader settings take precedence (including an explicit disable). Without saved settings, the reader checks FlClash's effective `config.yaml` in `~/Library/Application Support/com.follow.clash/` or its sandbox container, then `~/.config/mihomo/config.yaml`. It uses `http://127.0.0.1` and the positive top-level `mixed-port`, falling back to the HTTP `port`. SOCKS and controller ports are not HTTP proxies. When disabled or no listener is configured, these macOS requests go directly without a system or environment proxy. Other platforms retain their existing system proxy behavior.
 
 ## AI Features (optional)
 

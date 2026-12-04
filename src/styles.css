@@ -1649,6 +1649,27 @@ body::after {
     overflow-y: auto;
 }
 
+#proxy-settings {
+    position: fixed;
+    margin: auto;
+    border: 1px solid var(--border-color);
+    border-top: 3px solid var(--accent-color);
+    color: var(--text-primary);
+}
+
+#proxy-settings::backdrop {
+    background: rgba(28, 22, 15, 0.45);
+}
+
+#proxy-help {
+    margin: 0 0 1.25rem;
+    color: var(--text-secondary);
+}
+
+#proxy-error {
+    color: var(--danger-color);
+}
+
 .close-modal {
     position: absolute;
     top: 0.65rem;
@@ -2885,6 +2906,30 @@ html[data-theme="vscode-dark"] {
 
 .bilingual-content.parallel .translation-paragraph > .paragraph-translated {
     margin-bottom: 0;
+}
+
+/* Formatted originals render real block elements inside a half-width
+   column. Tables and code have intrinsic width; without a scroll
+   container they bleed across the column gap into the translated side. */
+.bilingual-content .paragraph-original table,
+.bilingual-content .paragraph-translated table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+}
+
+.bilingual-content .paragraph-original pre,
+.bilingual-content .paragraph-translated pre {
+    overflow-x: auto;
+    max-width: 100%;
+}
+
+/* Markdown headings inside a pair also inherit heading margins tuned for
+   the full-width article flow; in the narrow parallel column that gap
+   reads as a broken row. Tighten them inside bilingual pairs. */
+.bilingual-content .paragraph-original :is(h1, h2, h3, h4, h5, h6),
+.bilingual-content .paragraph-translated :is(h1, h2, h3, h4, h5, h6) {
+    margin: 0.3rem 0 0.4rem;
 }
 
 @container (max-width: 480px) {

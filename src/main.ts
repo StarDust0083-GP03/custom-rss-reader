@@ -4,6 +4,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { wireProxySettings } from "./features/http-proxy";
 import { state } from "./state";
 import { items as itemsApi, misc } from "./api";
 import {
@@ -21,6 +22,7 @@ import {
   searchItems,
   importOpml,
   exportOpml,
+  exportFavoriteBookmarks,
   openAddFeedModal,
   closeAddFeedModal,
   addSubscription,
@@ -160,6 +162,8 @@ async function init() {
   const menuActionHandlers: Record<string, () => void> = {
     "import-opml": () => importOpml(),
     "export-opml": () => exportOpml(),
+    "export-bookmarks": () => exportFavoriteBookmarks(),
+    "proxy-settings": wireProxySettings(),
     "mark-all-read": () => markAllAsRead(),
     "chroma-settings": () => openChromaSettingsModal(),
     "classify": () => { if (S.selectedItem) classifyItem(S.selectedItem); },
